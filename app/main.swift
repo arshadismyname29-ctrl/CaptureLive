@@ -36,6 +36,10 @@ let realDepthArg = Double(argValue("--real-depth") ?? "2.0") ?? 2.0  // same for
 let genLimitArg = Int(argValue("--gen-limit") ?? "2") ?? 2     // max frames waiting before an in-between frame is skipped
 let realLimitArg = Int(argValue("--real-limit") ?? "2") ?? 2   // max frames waiting for the screen (Smooth off)
 let startTear = args.contains("--tear") || (!args.contains("--no-tear") && UserDefaults.standard.bool(forKey: "tear"))
+// yuvs by default. This card can't push it at a true 60 over USB (measured 58.5–59.3 fps → a repeated frame
+// about once a second on a 60 Hz screen), and 420v does run at 60.0 — but live, 420v made frame generation
+// twice as slow (11.3 vs 5.1 ms; not reproducible offline) and the total delay 91.8 vs 70.5 ms, with as many
+// hitches. Card 30 mode is the even-pacing option. --format 420v keeps it available for testing.
 let wantFormat = argValue("--format") ?? "yuvs"
 let dumpFrames = args.contains("--dump")   // debug: save one A / generated / B triple to the scratch folder
 let simulate30 = args.contains("--simulate30")   // test: drop every other frame to mimic a 30 fps game
@@ -146,14 +150,14 @@ final class Stats {
         if generated { genShown += 1 } else { glassSum += ms; glassMax = max(glassMax, ms) }
         lock.unlock()
     }
-    func replacedWaiting() { lock.lock(); replaced += 1; lock.unlock() }
+    func replacedWaiting() { lock.lock(); replaced += 1; lock.unlock(); trace.ev("skip", CACurrentMediaTime(), s: "queue-full") }
     private var gpuGen = 0.0, gpuGenN = 0, gpuReal = 0.0, gpuRealN = 0
     func gpu(_ ms: Double, generated: Bool) {
         lock.lock(); if generated { gpuGen += ms; gpuGenN += 1 } else { gpuReal += ms; gpuRealN += 1 }; lock.unlock()
     }
     func uniqueFrame() { lock.lock(); unique += 1; lock.unlock() }
     private var skip: [String: Int] = [:], missed = 0, gaps = 0, lastPresent = 0.0, uniqGaps: [Int] = [0, 0, 0, 0]
-    func skipped(_ why: String) { lock.lock(); skip[why, default: 0] += 1; lock.unlock() }
+    func skipped(_ why: String) { lock.lock(); skip[why, default: 0] += 1; lock.unlock(); trace.ev("skip", CACurrentMediaTime(), s: why) }
     private var capDrops: [String: Int] = [:]
     func captureDrop(_ why: String) { lock.lock(); capDrops[why, default: 0] += 1; lock.unlock() }
     func missedPresent() { lock.lock(); missed += 1; lock.unlock() }
@@ -213,6 +217,40 @@ final class Stats {
     }
 }
 let stats = Stats()
+
+// MARK: - Per-frame trace (--trace SECONDS): every event with its time, written as CSV when the time is up
+
+final class Trace {
+    struct Ev { let kind: StaticString; let t, a, b, c: Double; let s: String }
+    private let lock = NSLock()
+    private var evs: [Ev] = []
+    private(set) var on = false
+    private var until = 0.0
+    private var written = false
+    let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/CaptureLive-trace.csv")
+    func start(seconds: Double) {
+        lock.lock(); evs.reserveCapacity(Int(seconds * 600)); until = CACurrentMediaTime() + seconds; on = true; lock.unlock()
+        log(String(format: "Trace: recording %.0f s to %@", seconds, url.path))
+    }
+    /// kind, time (host seconds), then up to three numbers and a short text
+    @inline(__always) func ev(_ kind: StaticString, _ t: Double, _ a: Double = 0, _ b: Double = 0, _ c: Double = 0, s: String = "") {
+        guard on else { return }
+        lock.lock()
+        if CACurrentMediaTime() > until { lock.unlock(); write(); return }
+        evs.append(Ev(kind: kind, t: t, a: a, b: b, c: c, s: s))
+        lock.unlock()
+    }
+    func write() {
+        lock.lock(); guard on, !written else { lock.unlock(); return }; written = true; on = false; let e = evs; evs = []; lock.unlock()
+        var out = "kind,t,a,b,c,s\n"
+        out.reserveCapacity(e.count * 60)
+        for x in e { out += "\(x.kind),\(String(format: "%.6f", x.t)),\(String(format: "%.6f", x.a)),\(String(format: "%.4f", x.b)),\(String(format: "%.4f", x.c)),\(x.s)\n" }
+        try? out.write(to: url, atomically: true, encoding: .utf8)
+        log("Trace: wrote \(e.count) events to \(url.path)")
+    }
+}
+let trace = Trace()
+let traceSeconds = Double(argValue("--trace") ?? "") ?? 0
 
 // MARK: - Live metrics for the on-screen performance overlay (P)
 
@@ -507,34 +545,62 @@ kernel void stillUpdate(texture2d<float> af [[texture(0)]], texture2d<float> bf 
     still.write(float4(a), gid);
 }
 
+kernel void stillUpdate420(texture2d<float> ay [[texture(0)]], texture2d<float> ac [[texture(1)]],
+                           texture2d<float> by [[texture(2)]], texture2d<float> bc [[texture(3)]],
+                           texture2d<float, access::read_write> still [[texture(4)]],
+                           sampler sm [[sampler(0)]], uint2 gid [[thread_position_in_grid]]) {
+    uint w = still.get_width(), h = still.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5) / float2(w, h);
+    float2 ca = ac.sample(sm, uv).rg, cb = bc.sample(sm, uv).rg;
+    float3 dd = abs(yuv2rgb(ay.sample(sm, uv).r, ca.r, ca.g) - yuv2rgb(by.sample(sm, uv).r, cb.r, cb.g));
+    float a = still.read(gid).r;
+    a = max(dd.r, max(dd.g, dd.b)) < 0.05 ? min(a + 1.0 / 255.0, 1.0) : 0.0;
+    still.write(float4(a), gid);
+}
+
 // Generated (in-between) frame: 720p interpolated picture + fine detail restored from the two real
 // 1080p frames around it. Detail = real frame minus its own 720p copy (exactly what 720p lost). Where
 // the two real frames disagree (motion), the restore fades out so moving edges never ghost.
 // HUD protection: pixels that are the same in both real frames (crosshair, minimap, ammo, health…) are
 // static overlays; the ML interpolator smears them as the world moves behind, which flickers at 60 Hz.
 // Those pixels are taken straight from the real frames instead.
-static float3 genFetch(texture2d<float> my, texture2d<float> mc, texture2d<float> af, texture2d<float> bf,
-                       texture2d<float> as, texture2d<float> bs, texture2d<float> still, sampler sm, float2 uv,
-                       float restore, float hud) {
-    float y = my.sample(sm, uv).r;
-    float2 c = mc.sample(sm, uv).rg;
-    float3 va = af.sample(sm, uv).rgb, vb = bf.sample(sm, uv).rgb;       // gbgr422: g = Y, b = Cb, r = Cr
+// Core of a generated pixel. y/c = interpolated 720p picture; va/vb = the two real 1080p pixels as (Y, Cb, Cr);
+// ysa/ysb = the real frames' own 720p luma at this spot; stillv = stillness count.
+static float3 genCore(float y, float2 c, float3 va, float3 vb, float ysa, float ysb, float stillv, float restore, float hud) {
     if (restore > 0.0) {
-        float ysa = as.sample(sm, uv).r, ysb = bs.sample(sm, uv).r;
         float w = 1.0 - smoothstep(0.02, 0.08, abs(ysa - ysb));
-        y += restore * w * 0.5 * ((va.g - ysa) + (vb.g - ysb));
+        y += restore * w * 0.5 * ((va.x - ysa) + (vb.x - ysb));
     }
     float3 gen = yuv2rgb(y, c.r, c.g);
     if (hud > 0.0) {
-        float3 ra = yuv2rgb(va.g, va.b, va.r), rb = yuv2rgb(vb.g, vb.b, vb.r);
+        float3 ra = yuv2rgb(va.x, va.y, va.z), rb = yuv2rgb(vb.x, vb.y, vb.z);
         float3 dd = abs(ra - rb);
         // Only pixels that have stayed unchanged for ~6 real frames (~0.2 s) count as HUD. Slow-moving
         // objects also look "unchanged" between two frames, but not for that long.
-        float held = smoothstep(5.0 / 255.0, 7.0 / 255.0, still.sample(sm, uv).r);
+        float held = smoothstep(5.0 / 255.0, 7.0 / 255.0, stillv);
         float keep = hud * held * (1.0 - smoothstep(0.035, 0.09, max(dd.r, max(dd.g, dd.b))));
         gen = mix(gen, 0.5 * (ra + rb), keep);
     }
     return gen;
+}
+
+// Real frames in yuvs (gbgr422: g = Y, b = Cb, r = Cr)
+static float3 genFetch(texture2d<float> my, texture2d<float> mc, texture2d<float> af, texture2d<float> bf,
+                       texture2d<float> as, texture2d<float> bs, texture2d<float> still, sampler sm, float2 uv,
+                       float restore, float hud) {
+    float3 a = af.sample(sm, uv).rgb, b = bf.sample(sm, uv).rgb;
+    return genCore(my.sample(sm, uv).r, mc.sample(sm, uv).rg, float3(a.g, a.b, a.r), float3(b.g, b.b, b.r),
+                   as.sample(sm, uv).r, bs.sample(sm, uv).r, still.sample(sm, uv).r, restore, hud);
+}
+
+// Real frames in 420v (Y plane + CbCr plane)
+static float3 genFetch420(texture2d<float> my, texture2d<float> mc, texture2d<float> ay, texture2d<float> ac,
+                          texture2d<float> by, texture2d<float> bc, texture2d<float> as, texture2d<float> bs,
+                          texture2d<float> still, sampler sm, float2 uv, float restore, float hud) {
+    float3 a = float3(ay.sample(sm, uv).r, ac.sample(sm, uv).rg), b = float3(by.sample(sm, uv).r, bc.sample(sm, uv).rg);
+    return genCore(my.sample(sm, uv).r, mc.sample(sm, uv).rg, a, b,
+                   as.sample(sm, uv).r, bs.sample(sm, uv).r, still.sample(sm, uv).r, restore, hud);
 }
 
 fragment float4 fragGen(VOut in [[stage_in]], texture2d<float> my [[texture(0)]], texture2d<float> mc [[texture(1)]],
@@ -549,6 +615,22 @@ fragment float4 fragGen(VOut in [[stage_in]], texture2d<float> my [[texture(0)]]
                           genFetch(my, mc, af, bf, as, bs, still, sm, uv + float2(0,  d.y), p.restore, p.hud),
                           genFetch(my, mc, af, bf, as, bs, still, sm, uv + float2( d.x, 0), p.restore, p.hud),
                           genFetch(my, mc, af, bf, as, bs, still, sm, uv + float2(-d.x, 0), p.restore, p.hud), p.sharpen), p.sharpenMix);
+    return float4(grade(c, p), 1);
+}
+
+fragment float4 fragGen420(VOut in [[stage_in]], texture2d<float> my [[texture(0)]], texture2d<float> mc [[texture(1)]],
+                           texture2d<float> ay [[texture(2)]], texture2d<float> ac [[texture(3)]],
+                           texture2d<float> by [[texture(4)]], texture2d<float> bc [[texture(5)]],
+                           texture2d<float> as [[texture(6)]], texture2d<float> bs [[texture(7)]],
+                           texture2d<float> still [[texture(8)]],
+                           sampler sm [[sampler(0)]], constant Params &p [[buffer(0)]]) {
+    float2 uv = in.uv, d = p.texel;
+    float3 c = genFetch420(my, mc, ay, ac, by, bc, as, bs, still, sm, uv, p.restore, p.hud);
+    if (p.sharpenMix > 0.0)
+        c = mix(c, cas(c, genFetch420(my, mc, ay, ac, by, bc, as, bs, still, sm, uv + float2(0, -d.y), p.restore, p.hud),
+                          genFetch420(my, mc, ay, ac, by, bc, as, bs, still, sm, uv + float2(0,  d.y), p.restore, p.hud),
+                          genFetch420(my, mc, ay, ac, by, bc, as, bs, still, sm, uv + float2( d.x, 0), p.restore, p.hud),
+                          genFetch420(my, mc, ay, ac, by, bc, as, bs, still, sm, uv + float2(-d.x, 0), p.restore, p.hud), p.sharpen), p.sharpenMix);
     return float4(grade(c, p), 1);
 }
 """
@@ -647,6 +729,37 @@ final class SmoothEngine {
     }
 }
 
+/// Keeps the Mac out of deep idle while Smooth runs. Measured on the M2: called every 33 ms (once per game
+/// frame) Apple's interpolator took ~10.8 ms; with one busy thread it took ~4.4 ms and was far steadier.
+/// Any sleep in the loop (even 1 ms) lets the chip idle again, so it spins; at background priority it runs
+/// on an efficiency core (same 4.4 ms result, least power). Only while Smooth is on and CaptureLive is in front.
+final class KeepAwake {
+    static let shared = KeepAwake()
+    var smoothOn = false
+    var appActive = true
+    private var started = false
+    // Off by default: in the live app it made no difference (11.1 vs 11.3 ms per generated frame), as the
+    // capture and drawing already keep the chip busy. Kept as an option for testing.
+    let disabled = !args.contains("--keepawake")
+    func start() {
+        guard !started, !disabled else { return }
+        started = true
+        let t = Thread { [unowned self] in
+            while true {
+                if self.smoothOn && self.appActive {
+                    let end = CACurrentMediaTime() + 0.05
+                    while CACurrentMediaTime() < end { }       // busy: no idle state for the chip
+                } else {
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+            }
+        }
+        t.qualityOfService = .background
+        t.name = "keep-awake"
+        t.start()
+    }
+}
+
 /// The real frames on either side of a generated frame (full 1080p + their 720p copies), kept alive
 /// until the generated frame is drawn so its lost fine detail can be restored.
 struct GenRefs { let aFull: CVPixelBuffer; let bFull: CVPixelBuffer; let aSmall: CVPixelBuffer; let bSmall: CVPixelBuffer }
@@ -660,7 +773,9 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     let pipe420: MTLRenderPipelineState
     let pipe422: MTLRenderPipelineState
     let pipeGen: MTLRenderPipelineState
+    let pipeGen420: MTLRenderPipelineState
     let stillPipe: MTLComputePipelineState
+    let stillPipe420: MTLComputePipelineState
     let pipeCopy: MTLRenderPipelineState
     let pipeOverlay: MTLRenderPipelineState
     let sampler: MTLSamplerState
@@ -738,7 +853,9 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         if outstanding >= limit { lock.unlock(); if wantStats { stats.replacedWaiting() }; return }
         lastQueuedT = t
         outstanding += 1
+        let o = outstanding
         lock.unlock()
+        trace.ev("hand", CACurrentMediaTime(), t, refs != nil ? 1 : 0, Double(o))
         presentQueue.async { self.renderFrame(pb, t, generated: refs != nil, refs: refs) }   // serial: order kept
     }
     private var abandoned = Set<Int>()
@@ -759,7 +876,9 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         pipe420 = pipeline("frag420")
         pipe422 = pipeline("frag422")
         pipeGen = pipeline("fragGen")
+        pipeGen420 = pipeline("fragGen420")
         stillPipe = try! dev.makeComputePipelineState(function: lib.makeFunction(name: "stillUpdate")!)
+        stillPipe420 = try! dev.makeComputePipelineState(function: lib.makeFunction(name: "stillUpdate420")!)
         pipeCopy = pipeline("fragCopy")
         let od = MTLRenderPipelineDescriptor()
         od.vertexFunction = lib.makeFunction(name: "vtx"); od.fragmentFunction = lib.makeFunction(name: "fragCopy")
@@ -883,7 +1002,8 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var ownKey = (0, 0, OSType(0))
     func own(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), pf = CVPixelBufferGetPixelFormatType(pb)
-        guard pf == kCVPixelFormatType_422YpCbCr8_yuvs else { return nil }
+        let is420 = pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        guard pf == kCVPixelFormatType_422YpCbCr8_yuvs || is420 else { return nil }
         if ownPool == nil || ownKey != (w, h, pf) {
             let attrs: [String: Any] = [kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h,
                                         kCVPixelBufferPixelFormatTypeKey as String: pf,
@@ -894,11 +1014,15 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         }
         var out: CVPixelBuffer?
         guard let pool = ownPool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess, let dst = out,
-              let ts = texture(pb, plane: 0, format: .gbgr422), let td = texture(dst, plane: 0, format: .gbgr422),
               let cb = queue.makeCommandBuffer(), let bl = cb.makeBlitCommandEncoder() else { return nil }
-        bl.copy(from: CVMetalTextureGetTexture(ts)!, to: CVMetalTextureGetTexture(td)!)
+        var keep: [CVMetalTexture] = []
+        let planes: [(Int, MTLPixelFormat)] = is420 ? [(0, .r8Unorm), (1, .rg8Unorm)] : [(0, .gbgr422)]
+        for (pl, f) in planes {
+            guard let ts = texture(pb, plane: pl, format: f), let td = texture(dst, plane: pl, format: f) else { bl.endEncoding(); return nil }
+            bl.copy(from: CVMetalTextureGetTexture(ts)!, to: CVMetalTextureGetTexture(td)!)
+            keep += [ts, td]
+        }
         bl.endEncoding()
-        let keep = [ts, td]
         cb.addCompletedHandler { _ in _ = keep }   // card buffer released as soon as the GPU copy ran
         cb.commit()                                 // same queue as all later GPU work → ordered, no CPU wait
         return dst
@@ -916,20 +1040,27 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     /// Advance the stillness count with a new real frame `b` (previous real frame `a`). Runs on the GPU
     /// queue ahead of any later draw, so the generated frame for (a, b) sees the updated count.
     func updateStill(_ a: CVPixelBuffer, _ b: CVPixelBuffer) {
-        guard CVPixelBufferGetPixelFormatType(a) == kCVPixelFormatType_422YpCbCr8_yuvs,
-              CVPixelBufferGetPixelFormatType(b) == kCVPixelFormatType_422YpCbCr8_yuvs,
-              let ta = texture(a, plane: 0, format: .gbgr422), let tb = texture(b, plane: 0, format: .gbgr422) else { return }
+        let pfa = CVPixelBufferGetPixelFormatType(a), pfb = CVPixelBufferGetPixelFormatType(b)
+        guard pfa == pfb else { return }
+        var tex: [CVMetalTexture] = []
+        if pfa == kCVPixelFormatType_422YpCbCr8_yuvs {
+            guard let ta = texture(a, plane: 0, format: .gbgr422), let tb = texture(b, plane: 0, format: .gbgr422) else { return }
+            tex = [ta, tb]
+        } else if pfa == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            guard let ay = texture(a, plane: 0, format: .r8Unorm), let ac = texture(a, plane: 1, format: .rg8Unorm),
+                  let by = texture(b, plane: 0, format: .r8Unorm), let bc = texture(b, plane: 1, format: .rg8Unorm) else { return }
+            tex = [ay, ac, by, bc]
+        } else { return }
         let w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b)
         if stillTex == nil || stillTex!.width != w || stillTex!.height != h { stillTex = makeStill(w, h) }
         let cb = queue.makeCommandBuffer()!, enc = cb.makeComputeCommandEncoder()!
-        enc.setComputePipelineState(stillPipe)
-        enc.setTexture(CVMetalTextureGetTexture(ta), index: 0)
-        enc.setTexture(CVMetalTextureGetTexture(tb), index: 1)
-        enc.setTexture(stillTex, index: 2)
+        enc.setComputePipelineState(tex.count == 2 ? stillPipe : stillPipe420)
+        for (i, t) in tex.enumerated() { enc.setTexture(CVMetalTextureGetTexture(t), index: i) }
+        enc.setTexture(stillTex, index: tex.count)
         enc.setSamplerState(sampler, index: 0)
         enc.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         enc.endEncoding()
-        let keep = [ta, tb]
+        let keep = tex
         cb.addCompletedHandler { _ in _ = keep }
         cb.commit()
     }
@@ -940,6 +1071,7 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     func setSmoothTarget(_ t: Int) { renderQueue.async { self.target45 = (t == 45); self.alt45 = false } }
 
     func setSmooth(_ on: Bool) {
+        KeepAwake.shared.smoothOn = on
         renderQueue.async {
             self.stillTex = nil
             self.lock.lock(); self.smooth = on; self.fifo.removeAll(); self.inFlightSince = nil; self.lastQueuedT = 0; self.outstanding = 0; self.lock.unlock()
@@ -964,6 +1096,7 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     func captureOutput(_ o: AVCaptureOutput, didOutput sb: CMSampleBuffer, from c: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
         let capT = hostSeconds(CMSampleBufferGetPresentationTimeStamp(sb), clock: clock)
+        trace.ev("cap", CACurrentMediaTime(), capT)
         if wantStats { stats.frame(capToApp: (CACurrentMediaTime() - capT) * 1000) }
         metrics.captured()
 
@@ -971,7 +1104,7 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         // and never throws a card frame away. A short backlog is allowed; beyond that the oldest work is
         // skipped by our own logic instead of macOS dropping a random (possibly new) game frame.
         lock.lock(); let backlog = pending; if backlog < 2 { pending += 1 }; lock.unlock()
-        guard backlog < 2 else { if wantStats { stats.captureDrop("backlog") }; return }
+        guard backlog < 2 else { trace.ev("skip", CACurrentMediaTime(), capT, s: "backlog"); if wantStats { stats.captureDrop("backlog") }; return }
         renderQueue.async {
             self.lock.lock(); self.pending -= 1; let smoothOn = self.smooth, tearOn = self.tear; self.lock.unlock()
             // Both modes hand frames to macOS immediately (no waiting for a refresh tick: that cost a whole
@@ -981,8 +1114,9 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     }
 
     func captureOutput(_ o: AVCaptureOutput, didDrop sb: CMSampleBuffer, from c: AVCaptureConnection) {
-        guard wantStats else { return }
         let why = CMGetAttachment(sb, key: kCMSampleBufferAttachmentKey_DroppedFrameReason, attachmentModeOut: nil) as? String
+        trace.ev("macdrop", CACurrentMediaTime(), hostSeconds(CMSampleBufferGetPresentationTimeStamp(sb), clock: clock), s: why ?? "?")
+        guard wantStats else { return }
         stats.captureDrop(why.map { String($0.split(separator: "_").last ?? "?") } ?? "?")
     }
 
@@ -1118,7 +1252,9 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         // Card at 30 fps: it already sends one copy per game frame — skip repeat detection entirely
         let sig = card30 ? [] : signature(pb)
         var isRep = false
-        if !card30, let last = lastUnique { isRep = isRepeat(change: changed(sig, last.sig), sinceLast: capT - last.t) }
+        var chg = -1.0
+        if !card30, let last = lastUnique { chg = changed(sig, last.sig); isRep = isRepeat(change: chg, sinceLast: capT - last.t) }
+        trace.ev("sig", CACurrentMediaTime(), capT, chg, lastUnique.map { capT - $0.t } ?? 0, s: isRep ? "rep" : "new")
         if isRep {
             if wantStats { stats.duplicate() }
             return                                         // the game repeated this frame: generate instead
@@ -1155,11 +1291,15 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                         : gap <= 0.025 ? "short-gap" : phases.isEmpty ? "long-gap" : interpBusy ? "busy" : now <= slowUntil ? "slow" : "engine"
                 stats.skipped(why)
             }
-            showReal(pb, capT); return
+            // A 60 fps picture (menus, some scenes) passes straight through: keep the normal 2-frame limit,
+            // otherwise frames piled up (measured 104–126 ms instead of ~45).
+            if !gameIs30 && !interpBusy { schedule(pb, capT, realLimit: realLimitArg) } else { showReal(pb, capT) }
+            return
         }
         interpBusy = true
         jobID += 1
         let job = jobID
+        trace.ev("gen0", CACurrentMediaTime(), capT, Double(job), Double(phases.count))
         let refs = GenRefs(aFull: a.pb, bFull: pb, aSmall: aSmall, bSmall: bSmall)
         let budget = phases.count == 1 ? 16.0 : 30.0     // ms; later than this, the in-between frames are dropped
         var made: [CVPixelBuffer] = [], total = 0.0
@@ -1180,6 +1320,7 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         func step(_ i: Int) {
             eng.interpolate(aSmall, a.t, bSmall, capT, phase: phases[i]) { [weak self] mid, ms in
                 guard let self = self else { return }
+                trace.ev("gen1", CACurrentMediaTime(), capT, Double(job), ms, s: mid == nil ? "fail" : "")
                 total += ms
                 if let m = mid { made.append(m) }
                 if wantStats { stats.interpolated(ms: mid != nil ? ms : nil) }
@@ -1231,9 +1372,38 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     static var hudKeep: Float = 1.0
 
     /// Draws `pb` to the screen, or (self-test) into `offscreen` with an explicit look.
+    /// Standing-queue guard (present queue only). Frames handed over at the rate the screen takes them can sit
+    /// one or two refreshes deep for good: measured 83–97 ms card→present instead of ~50 until something
+    /// happened to drain it. Each in-between frame's age at draw time is compared with the best age of the
+    /// last 15 s; if even the best of the last 1.5 s is >0.6 refresh worse, one in-between frame is left out
+    /// (one refresh shows the real frame a little early) and the queue is a refresh shorter for good.
+    private var ageHist: [(t: Double, age: Double)] = []
+    private var lastQueueDrop = 0.0
+    private func standingQueue(age: Double) -> Bool {
+        let now = CACurrentMediaTime()
+        ageHist.append((now, age))
+        while let f = ageHist.first, now - f.t > 15 { ageHist.removeFirst() }
+        guard now - lastQueueDrop > 5, let first = ageHist.first, now - first.t > 5 else { return false }
+        // "best" = a low percentile (not the single luckiest frame), "recent" = the best of the last 1.5 s.
+        // Normal jitter moves these ~10 ms apart; a real standing queue is a whole refresh or more.
+        let sorted = ageHist.map { $0.age }.sorted()
+        let best = sorted[sorted.count / 20]
+        var recent = Double.infinity
+        for h in ageHist where now - h.t <= 1.5 { recent = min(recent, h.age) }
+        guard recent > best + 0.9 / 60 else { return false }
+        lastQueueDrop = now
+        ageHist.removeAll { now - $0.t <= 1.5 }       // measure afresh after the drop
+        trace.ev("skip", now, s: "standing-queue")
+        if wantStats { stats.skipped("standing-queue") }
+        log(String(format: "Queue: frames were waiting %.0f ms longer than needed; dropped one in-between frame", (recent - best) * 1000))
+        return true
+    }
+
     func renderFrame(_ pb: CVPixelBuffer, _ capT: Double, generated: Bool = false, refs: GenRefs? = nil, countPresent: Bool = false,
                      offscreen: MTLTexture? = nil, lookOverride: Look? = nil) {
         var drawable: CAMetalDrawable?
+        // Decide before taking a display buffer: one taken and not presented starved the layer (screen froze).
+        if offscreen == nil && generated && standingQueue(age: CACurrentMediaTime() - capT) { return }
         if offscreen == nil {
             let t0 = CACurrentMediaTime()
             drawable = layer.nextDrawable()
@@ -1250,8 +1420,10 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             else { sharpen = 0; sharpenMix = MetalRenderer.genNaturalMix }
         }
         // Generated frames with real-frame references get detail restored at full (1080p) resolution.
-        let restoreOK = refs.map { CVPixelBufferGetPixelFormatType($0.aFull) == kCVPixelFormatType_422YpCbCr8_yuvs
-                                   && CVPixelBufferGetPixelFormatType($0.bFull) == kCVPixelFormatType_422YpCbCr8_yuvs } ?? false
+        let refPF = refs.map { CVPixelBufferGetPixelFormatType($0.aFull) } ?? 0
+        let refs420 = refPF == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let restoreOK = refs.map { (refPF == kCVPixelFormatType_422YpCbCr8_yuvs || refs420)
+                                   && CVPixelBufferGetPixelFormatType($0.bFull) == refPF } ?? false
         let detailW = restoreOK ? CVPixelBufferGetWidth(refs!.aFull) : vw, detailH = restoreOK ? CVPixelBufferGetHeight(refs!.aFull) : vh
         var params = Params(saturation: l.saturation * satBoost, vibrance: l.vibrance, contrast: l.contrast, sharpen: sharpen,
                             lift: l.lift, skin: l.skin, sharpenMix: sharpenMix, restore: restoreOK ? 1 : 0, hud: restoreOK ? MetalRenderer.hudKeep : 0, pad: 0,
@@ -1277,7 +1449,17 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         rp.colorAttachments[0].storeAction = .store
         let enc = cb.makeRenderCommandEncoder(descriptor: rp)!
 
-        if restoreOK, let r = refs,
+        if restoreOK, refs420, let r = refs,
+           let y = texture(pb, plane: 0, format: .r8Unorm), let uv = texture(pb, plane: 1, format: .rg8Unorm),
+           let ay = texture(r.aFull, plane: 0, format: .r8Unorm), let ac = texture(r.aFull, plane: 1, format: .rg8Unorm),
+           let by = texture(r.bFull, plane: 0, format: .r8Unorm), let bc = texture(r.bFull, plane: 1, format: .rg8Unorm),
+           let asm = texture(r.aSmall, plane: 0, format: .r8Unorm), let bsm = texture(r.bSmall, plane: 0, format: .r8Unorm) {
+            enc.setRenderPipelineState(pipeGen420)
+            let all = [y, uv, ay, ac, by, bc, asm, bsm]
+            for (i, t) in all.enumerated() { enc.setFragmentTexture(CVMetalTextureGetTexture(t), index: i) }
+            enc.setFragmentTexture(stillTex ?? zeroTex, index: 8)
+            keep = all
+        } else if restoreOK, let r = refs,
            let y = texture(pb, plane: 0, format: .r8Unorm), let uv = texture(pb, plane: 1, format: .rg8Unorm),
            let af = texture(r.aFull, plane: 0, format: .gbgr422), let bf = texture(r.bFull, plane: 0, format: .gbgr422),
            let asm = texture(r.aSmall, plane: 0, format: .r8Unorm), let bsm = texture(r.bSmall, plane: 0, format: .r8Unorm) {
@@ -1325,6 +1507,11 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             e2.endEncoding()
         }
         if let drawable = drawable {
+            if trace.on {
+                let g: Double = generated ? 1 : 0
+                trace.ev("draw", CACurrentMediaTime(), capT, g)
+                drawable.addPresentedHandler { d in trace.ev("shown", d.presentedTime, capT, g) }
+            }
             if wantStats || metrics.enabled {
                 let handedAt = CACurrentMediaTime()
                 if wantStats && !generated { stats.cardToPresent((handedAt - capT) * 1000) }
@@ -1353,17 +1540,25 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     /// Self-test: a fixed crosshair over a moving background, through the real interpolator + generated-frame
     /// shader, with HUD protection off/on. Prints crosshair brightness vs a real frame.
-    func hudSelfTest() {
+    func hudSelfTest(_ pf: OSType = kCVPixelFormatType_422YpCbCr8_yuvs) {
+        let is420 = pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        log("hudtest format: \(is420 ? "420v" : "yuvs")")
+        stillTex = nil
         let eng = SmoothEngine(); let sem = DispatchSemaphore(value: 0)
         eng.start { _, _ in sem.signal() }; sem.wait()
         guard eng.ready else { log("hudtest: engine not ready"); return }
         let W = 1920, H = 1080
         func frame(shift: Int, obj: Int = 0) -> CVPixelBuffer {
             var pb: CVPixelBuffer?
-            CVPixelBufferCreate(nil, W, H, kCVPixelFormatType_422YpCbCr8_yuvs, [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+            CVPixelBufferCreate(nil, W, H, pf, [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
                                 kCVPixelBufferMetalCompatibilityKey as String: true] as CFDictionary, &pb)
             let b = pb!; CVPixelBufferLockBaseAddress(b, [])
-            let base = CVPixelBufferGetBaseAddress(b)!.assumingMemoryBound(to: UInt8.self), bpr = CVPixelBufferGetBytesPerRow(b)
+            let base = (is420 ? CVPixelBufferGetBaseAddressOfPlane(b, 0)! : CVPixelBufferGetBaseAddress(b)!).assumingMemoryBound(to: UInt8.self)
+            let bpr = is420 ? CVPixelBufferGetBytesPerRowOfPlane(b, 0) : CVPixelBufferGetBytesPerRow(b)
+            if is420 {
+                let c = CVPixelBufferGetBaseAddressOfPlane(b, 1)!.assumingMemoryBound(to: UInt8.self)
+                memset(c, 128, CVPixelBufferGetBytesPerRowOfPlane(b, 1) * H / 2)
+            }
             for y in 0..<H { for x in 0..<W {
                 var Y = UInt8(60 + ((x + shift + y / 2) / 12 % 2) * 90)            // moving diagonal stripes
                 if x >= 400 && x < 700 && y >= 700 && y < 900 {                     // slow object: 3 px / frame
@@ -1371,6 +1566,7 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 }
                 let cx = abs(x - 960), cy = abs(y - 540)
                 if (cy <= 1 && cx >= 6 && cx <= 24) || (cx <= 1 && cy >= 6 && cy <= 24) || (cx <= 1 && cy <= 1) { Y = 235 }  // crosshair
+                if is420 { base[y * bpr + x] = Y; continue }
                 let o = y * bpr + x * 2
                 base[o] = Y; base[o + 1] = 128                                      // yuvs: Y0 Cb Y1 Cr
             } }
@@ -1413,12 +1609,14 @@ final class MetalRenderer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         var still = [UInt8](repeating: 0, count: W * H)
         stillTex!.getBytes(&still, bytesPerRow: W, from: MTLRegionMake2D(0, 0, W, H), mipmapLevel: 0)
         CVPixelBufferLockBaseAddress(A, .readOnly); CVPixelBufferLockBaseAddress(B, .readOnly)
-        let pa = CVPixelBufferGetBaseAddress(A)!.assumingMemoryBound(to: UInt8.self), pb2 = CVPixelBufferGetBaseAddress(B)!.assumingMemoryBound(to: UInt8.self)
-        let bpr = CVPixelBufferGetBytesPerRow(A)
+        let pa = (is420 ? CVPixelBufferGetBaseAddressOfPlane(A, 0)! : CVPixelBufferGetBaseAddress(A)!).assumingMemoryBound(to: UInt8.self)
+        let pb2 = (is420 ? CVPixelBufferGetBaseAddressOfPlane(B, 0)! : CVPixelBufferGetBaseAddress(B)!).assumingMemoryBound(to: UInt8.self)
+        let bpr = is420 ? CVPixelBufferGetBytesPerRowOfPlane(A, 0) : CVPixelBufferGetBytesPerRow(A)
+        let step = is420 ? 1 : 2
         var objN = 0, oldFrozen = 0, newFrozen = 0
         for y in 700..<900 { for x in 400..<700 {
             objN += 1
-            if abs(Int(pa[y * bpr + x * 2]) - Int(pb2[y * bpr + x * 2])) < 12 { oldFrozen += 1 }
+            if abs(Int(pa[y * bpr + x * step]) - Int(pb2[y * bpr + x * step])) < 12 { oldFrozen += 1 }
             if still[y * W + x] >= 6 { newFrozen += 1 }
         } }
         CVPixelBufferUnlockBaseAddress(A, .readOnly); CVPixelBufferUnlockBaseAddress(B, .readOnly)
@@ -1525,9 +1723,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let captureConfigQueue = DispatchQueue(label: "capture-config", qos: .userInitiated)
     var overlayTimer: Timer?
 
+    func applicationDidBecomeActive(_ n: Notification) { KeepAwake.shared.appActive = true }
+    func applicationWillResignActive(_ n: Notification) { KeepAwake.shared.appActive = false }
+
     func applicationDidFinishLaunching(_ n: Notification) {
+        KeepAwake.shared.start()
         if args.contains("--selftest") { renderer.selfTest(); exit(0) }
-        if args.contains("--hudtest") { renderer.hudSelfTest(); exit(0) }
+        if args.contains("--hudtest") { renderer.hudSelfTest(); renderer.hudSelfTest(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange); exit(0) }
         if args.contains("--help-png") {       // debug: save the H panel as an image
             let (d, w, h, _) = HelpPainter.paint([("H", "Show / hide these keys", ""), ("G", "Smooth frame generation: off → 60 → 45", "60 fps"),
                                                   ("C", "Colour look: Pop → Vivid → Punchy → Natural", "Pop"), ("Q", "Quit (Esc works too)", "")])
@@ -1657,6 +1859,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let d = CMVideoFormatDescriptionGetDimensions(video.activeFormat.formatDescription)
             log("Video: \(video.localizedName) — \(fourCC(video.activeFormat)) \(d.width)x\(d.height) @ \(String(format: "%.0f", 1 / CMTimeGetSeconds(video.activeVideoMinFrameDuration))) fps")
             DispatchQueue.main.async { self.applyCardFPS() }   // startup resets the card to 60; apply the chosen rate now
+            if traceSeconds > 0 {   // give Smooth's engine time to load, then record
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6) { trace.start(seconds: traceSeconds) }
+            }
         }
     }
 
@@ -1867,6 +2072,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func refreshTick(_ link: CADisplayLink) {
+        trace.ev("tick", CACurrentMediaTime(), link.timestamp, link.targetTimestamp)
         stats.tick(link.timestamp, link.targetTimestamp)
         renderer.noteTick(target: link.targetTimestamp, period: link.targetTimestamp - link.timestamp)
         let r = renderer
@@ -1936,7 +2142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ n: Notification) { session.stopRunning() }
+    func applicationWillTerminate(_ n: Notification) { trace.write(); session.stopRunning() }
 }
 
 // One-time: carry settings over from the app's earlier name ("PS5 Live", id local.arshad.ps5live)
