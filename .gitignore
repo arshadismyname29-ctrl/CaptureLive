@@ -1,0 +1,10 @@
+# Build output (people build it with app/build.sh)
+*.app/
+build/
+
+# macOS
+.DS_Store
+
+# Debug output
+*.log
+*-dump/
