@@ -34,9 +34,16 @@ It was built for playing **GTA 6 on a PS5 through a USB capture card on a MacBoo
 - A **USB capture card** that supports **1080p 60 fps** uncompressed (YUY2), such as the many low-cost "USB 3.0 HDMI capture" cards. No drivers needed.
 - A console connected to the capture card over HDMI.
 
+## Download (easiest)
+
+1. Download **CaptureLive-v1.0-macOS-AppleSilicon.zip** from the [latest release](https://github.com/arshadismyname29-ctrl/CaptureLive/releases/latest).
+2. Double-click the zip and move **CaptureLive.app** to your **Applications** folder.
+3. Open it. The first time, macOS will say it can't check the app for malware, because CaptureLive is a free open-source app that isn't signed with a paid Apple developer account. Click **Done**, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to CaptureLive. You only need to do this once.
+4. When macOS asks for **camera** access (capture cards appear as cameras), click **Allow**.
+
 ## Install (build from source)
 
-You need Xcode or the Command Line Tools (`xcode-select --install`).
+If you'd rather build it yourself, you need Xcode or the Command Line Tools (`xcode-select --install`).
 
 ```bash
 git clone https://github.com/arshadismyname29-ctrl/CaptureLive.git
