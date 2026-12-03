@@ -36,7 +36,7 @@ It was built for playing **GTA 6 on a PS5 through a USB capture card on a MacBoo
 
 ## Download (easiest)
 
-1. Download **CaptureLive-v1.0-macOS-AppleSilicon.zip** from the [latest release](https://github.com/arshadismyname29-ctrl/CaptureLive/releases/latest).
+1. Download the **CaptureLive-…-macOS-AppleSilicon.zip** file from the [latest release](https://github.com/arshadismyname29-ctrl/CaptureLive/releases/latest).
 2. Double-click the zip and move **CaptureLive.app** to your **Applications** folder.
 3. Open it. The first time, macOS will say it can't check the app for malware, because CaptureLive is a free open-source app that isn't signed with a paid Apple developer account. Click **Done**, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to CaptureLive. You only need to do this once.
 4. When macOS asks for **camera** access (capture cards appear as cameras), click **Allow**.
@@ -75,8 +75,8 @@ On first launch macOS asks for **camera** access (capture cards appear as camera
 |---|---|---|
 | Smooth off, no tearing | 60 fps (game's own 30) | ~42–58 ms |
 | Smooth off, lowest lag (tearing) | 60 fps | ~21 ms |
-| **Smooth 60**, card input 60 | **60 fps** | ~66–88 ms |
-| **Smooth 60**, card input 30 | **60 fps, perfectly even pacing** | ~91–139 ms |
+| **Smooth 60**, card input 60 | **60 fps**, about one repeated frame a second (many USB cards reach only ~59 fps at 1080p) | ~70 ms |
+| **Smooth 60**, card input 30 | **60 fps, perfectly even pacing** | ~98–100 ms |
 | Smooth 45 | ~45 fps | ~56–58 ms |
 
 The delay drifts by up to one screen refresh (16.7 ms) as the console's and the Mac's timing line up differently. Most USB capture cards add their own fixed delay, which no app can remove.
